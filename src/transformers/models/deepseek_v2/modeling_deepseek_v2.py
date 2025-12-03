@@ -19,6 +19,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import warnings
 from typing import Callable, Optional, Union
 
@@ -95,9 +96,10 @@ class DeepseekV2MoE(nn.Module):
     A mixed expert module containing shared experts.
     """
 
-    def __init__(self, config: DeepseekV2Config):
+    def __init__(self, config: DeepseekV2Config, layer_idx: Optional[int] = None):
         super().__init__()
         self.config = config
+        self.layer_idx = layer_idx
         self.num_experts_per_tok = config.num_experts_per_tok
 
         self.experts = nn.ModuleList(
@@ -112,6 +114,17 @@ class DeepseekV2MoE(nn.Module):
             self.shared_experts = DeepseekV2MLP(config=config, intermediate_size=intermediate_size)
         self.ep_rank = 0
         self.experts_per_rank = config.n_routed_experts
+        self._hidden_state_dump_enabled = bool(getattr(config, "dump_hidden_states", True))
+        dump_dir = getattr(config, "hidden_state_dump_dir", None)
+        if dump_dir is None:
+            dump_dir = os.path.join(".", "deepseek_hidden_states")
+        self._hidden_state_dump_dir = os.path.abspath(dump_dir)
+        layer_label = "na" if layer_idx is None else str(layer_idx)
+        self._hidden_state_dump_prefix = f"layer_{layer_label}_pid_{os.getpid()}"
+        self._hidden_state_dump_counter = 0
+        self._hidden_state_dump_called = False
+        if self._hidden_state_dump_enabled:
+            os.makedirs(self._hidden_state_dump_dir, exist_ok=True)
 
     def moe(self, hidden_states: torch.Tensor, topk_ids: torch.Tensor, topk_weight: torch.Tensor) -> torch.Tensor:
         cnts = topk_ids.new_zeros((topk_ids.shape[0], len(self.experts)))
@@ -147,11 +160,67 @@ class DeepseekV2MoE(nn.Module):
         )
         return hidden_states
 
+    def _dump_hidden_state_info(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weight: torch.Tensor,
+        orig_shape: torch.Size,
+    ) -> None:
+        """Persist per-token routing signal and expert weights for offline analysis."""
+        if not self._hidden_state_dump_enabled or hidden_states.numel() == 0:
+            return
+
+        seq_len = int(orig_shape[1]) if len(orig_shape) > 1 else 0
+        hidden_states_cpu = hidden_states.detach().to("cpu")
+        topk_ids_cpu = topk_ids.detach().to("cpu")
+        topk_weight_cpu = topk_weight.detach().to("cpu")
+
+        for token_offset in range(hidden_states_cpu.shape[0]):
+            batch_idx = token_offset // seq_len if seq_len else 0
+            position_idx = token_offset % seq_len if seq_len else token_offset
+
+            payload = {
+                "layer_idx": self.layer_idx,
+                "batch_index": int(batch_idx),
+                "position_index": int(position_idx),
+                "hidden_state": hidden_states_cpu[token_offset],
+                "topk_indices": topk_ids_cpu[token_offset],
+                "topk_weights": topk_weight_cpu[token_offset],
+                "experts": [],
+            }
+
+            for expert_id in topk_ids_cpu[token_offset].tolist():
+                expert_module = self.experts[int(expert_id)]
+                expert_payload = {
+                    "expert_id": int(expert_id),
+                    "gate_proj_weight": expert_module.gate_proj.weight.detach().to("cpu").clone(),
+                    "up_proj_weight": expert_module.up_proj.weight.detach().to("cpu").clone(),
+                    "down_proj_weight": expert_module.down_proj.weight.detach().to("cpu").clone(),
+                }
+                if expert_module.gate_proj.bias is not None:
+                    expert_payload["gate_proj_bias"] = expert_module.gate_proj.bias.detach().to("cpu").clone()
+                if expert_module.up_proj.bias is not None:
+                    expert_payload["up_proj_bias"] = expert_module.up_proj.bias.detach().to("cpu").clone()
+                if expert_module.down_proj.bias is not None:
+                    expert_payload["down_proj_bias"] = expert_module.down_proj.bias.detach().to("cpu").clone()
+                payload["experts"].append(expert_payload)
+
+            file_name = os.path.join(
+                self._hidden_state_dump_dir,
+                f"{self._hidden_state_dump_prefix}_{self._hidden_state_dump_counter:08d}.pt",
+            )
+            torch.save(payload, file_name)
+            self._hidden_state_dump_counter += 1
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         residuals = hidden_states
         orig_shape = hidden_states.shape
         topk_indices, topk_weights = self.gate(hidden_states)
         hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
+        if not self._hidden_state_dump_called:
+            self._dump_hidden_state_info(hidden_states, topk_indices, topk_weights, orig_shape)
+            self._hidden_state_dump_called = True
         hidden_states = self.moe(hidden_states, topk_indices, topk_weights).view(*orig_shape)
         hidden_states = hidden_states + self.shared_experts(residuals)
         return hidden_states
@@ -410,7 +479,10 @@ class DeepseekV2DecoderLayer(GradientCheckpointingLayer):
         self.hidden_size = config.hidden_size
 
         self.self_attn = DeepseekV2Attention(config=config, layer_idx=layer_idx)
-        self.mlp = DeepseekV2MoE(config) if layer_idx >= config.first_k_dense_replace else DeepseekV2MLP(config)
+        if layer_idx >= config.first_k_dense_replace:
+            self.mlp = DeepseekV2MoE(config, layer_idx=layer_idx)
+        else:
+            self.mlp = DeepseekV2MLP(config)
 
         self.input_layernorm = DeepseekV2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = DeepseekV2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
